@@ -9,3 +9,5 @@ exclude:
   - README.md
   - .editorconfig
   - .gitignore
+  - tools/
+  - azure-pipelines.yml

@@ -1,0 +1,118 @@
+# SpanishFortLodge: builds the site and uploads it to the HostGator account over FTPS.
+#
+# Every push to main builds and deploys. Pull requests into main only build, as a check.
+#
+# Setup, once, in Azure DevOps:
+#   1. Pipelines > New pipeline > GitHub > this repo > "Existing Azure Pipelines YAML file" > /azure-pipelines.yml
+#   2. Pipelines > Library > variable group "ftp-production" (one group for every site on the account) with:
+#        FTP_HOST       ftp.midatlanticinsurancegroup.com
+#        FTP_USER       the FTP account's user name
+#        FTP_PASSWORD   its password (click the lock icon to make it secret)
+#      then "Pipeline permissions" > + > this pipeline.
+#   3. This pipeline > Edit > Variables > + SITE_DIR = the site's folder on the server, e.g. example.com
+#      (relative to the FTP account's home folder, next to public_html). The deploy refuses public_html itself.
+#   4. Pipelines > Environments > "production" (created on the first run): add an Approvals check there if a
+#      person should OK each deploy.
+#
+# Optional pipeline variables: FTP_INSECURE_TLS = 1 if the FTPS certificate doesn't match FTP_HOST (better: use the
+# server name from cPanel, e.g. gator1234.hostgator.com, as FTP_HOST); FTP_DEBUG = 1 to log the FTP conversation.
+#
+# Nothing on the server is deleted except old hashed bundles, so config files kept on the server are never touched.
+#
+# The build writes the site into the repo root (for GitHub Pages). The pipeline copies the published files into
+# site/, leaving out what _config.yml keeps off GitHub Pages, and uploads that.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+variables:
+  nodeVersion: '24.x'
+
+stages:
+  - stage: Build
+    jobs:
+      - job: Build
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: NodeTool@0
+            displayName: Node $(nodeVersion)
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - task: Cache@2
+            displayName: Cache npm downloads
+            inputs:
+              key: 'npm | "$(Agent.OS)" | package-lock.json'
+              restoreKeys: 'npm | "$(Agent.OS)"'
+              path: $(Pipeline.Workspace)/.npm
+
+          - script: npm ci --cache $(Pipeline.Workspace)/.npm
+            displayName: Install packages
+
+          - script: npm run build
+            displayName: Build
+
+          # Everything at the root except the sources, tooling and repo files (the same list as _config.yml).
+          - script: |
+              set -e
+              rsync -a --exclude-from=- ./ site/ <<'EOF'
+              /.git*
+              /site/
+              /src/
+              /scripts/
+              /tools/
+              /node_modules/
+              /package.json
+              /package-lock.json
+              /README.md
+              /.editorconfig
+              /_config.yml
+              /azure-pipelines.yml
+              EOF
+            displayName: Gather the published files
+
+          # The build output and the upload script, as one artifact.
+          - script: |
+              set -e
+              mkdir -p "$(Build.ArtifactStagingDirectory)/site"
+              cp -R site/. "$(Build.ArtifactStagingDirectory)/site/"
+              cp tools/deploy-ftp.sh "$(Build.ArtifactStagingDirectory)/"
+            displayName: Gather the build
+
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: web
+            displayName: Save the build
+
+  - stage: Deploy
+    dependsOn: Build
+    # Only main, and not for pull requests.
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      - group: ftp-production
+    jobs:
+      - deployment: Upload
+        environment: production
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+                  displayName: Install lftp
+
+                # Secret variables reach a script only when named under env.
+                - script: bash "$(Pipeline.Workspace)/web/deploy-ftp.sh" "$(Pipeline.Workspace)/web/site" "$REMOTE_DIR"
+                  displayName: Upload the site
+                  env:
+                    FTP_HOST: $(FTP_HOST)
+                    FTP_USER: $(FTP_USER)
+                    FTP_PASSWORD: $(FTP_PASSWORD)
+                    FTP_INSECURE_TLS: $(FTP_INSECURE_TLS)
+                    REMOTE_DIR: $(SITE_DIR)
