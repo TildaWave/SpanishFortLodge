@@ -1,6 +1,6 @@
 // Builds the published site from src/ into the repo root, which GitHub Pages serves as-is (main branch, root folder).
 // Edit the files in src/, then run this and commit both src/ and the generated files at the root.
-//   HTML: minified (whitespace, comments, inline CSS/JS); CSS/JS links get a ?v=<hash> stamp so browsers pick up changes
+//   HTML: minified (whitespace, comments, inline CSS/JS); every CSS/JS file gets its content hash in its name (styles.<hash>.css) so browsers pick up changes
 //   CSS:  css/styles.css minified with clean-css (the Bootstrap files in css/vendor are already minified and copied as-is)
 //   JS:   minified with terser, then obfuscated with javascript-obfuscator
 //   Images, fonts and the favicon are copied as-is.
@@ -42,14 +42,12 @@ const OUTPUTS = [...HTML_FILES, 'css', 'js', 'assets', 'favicon.ico'];
 
 async function build() {
   for (const rel of OUTPUTS) await fs.rm(path.join(DIST, rel), { recursive: true, force: true });
-  const versions = {};
 
   for (const rel of CSS_FILES) {
     const src = await fs.readFile(path.join(SRC, rel), 'utf8');
     const result = new CleanCSS({ level: 2, rebase: false }).minify(src);
     if (result.errors.length) throw new Error(`${rel}: ${result.errors.join('; ')}`);
     await write(rel, result.styles, Buffer.byteLength(src));
-    versions[rel] = hash(result.styles);
   }
 
   for (const rel of JS_FILES) {
@@ -67,19 +65,14 @@ async function build() {
       stringArrayThreshold: 0.75,
     }).getObfuscatedCode();
     await write(rel, obf, Buffer.byteLength(src));
-    versions[rel] = hash(obf);
   }
 
   for (const rel of COPY) {
     await fs.cp(path.join(SRC, rel), path.join(DIST, rel), { recursive: true });
   }
-  for (const rel of ['css/vendor/bootstrap.min.css', 'css/vendor/bootstrap-icons/bootstrap-icons.min.css']) {
-    versions[rel] = hash(await fs.readFile(path.join(SRC, rel)));
-  }
 
   for (const rel of HTML_FILES) {
-    let src = await fs.readFile(path.join(SRC, rel), 'utf8');
-    for (const [file, v] of Object.entries(versions)) src = src.split(`"${file}"`).join(`"${file}?v=${v}"`);
+    const src = await fs.readFile(path.join(SRC, rel), 'utf8');
     const out = await minifyHtml(src, {
       collapseWhitespace: true,
       conservativeCollapse: true,
@@ -94,6 +87,21 @@ async function build() {
     await write(rel, out, Buffer.byteLength(src));
   }
 
+  // Every CSS/JS file the pages link gets its content hash in its name (css/styles.css -> css/styles.<hash>.css)
+  // and the links are updated: when a file changes, so does its name, so browsers never reuse an old copy.
+  const fingerprinted = new Map();
+  for (const rel of HTML_FILES) {
+    const file = path.join(DIST, rel);
+    let html = await fs.readFile(file, 'utf8');
+    for (const [, ref] of html.matchAll(/(?:href|src)="([^"?#:]+\.(?:css|js))"/g)) {
+      if (fingerprinted.has(ref)) continue;
+      const to = ref.replace(/\.(css|js)$/, `.${hash(await fs.readFile(path.join(DIST, ref)))}.$1`);
+      await fs.rename(path.join(DIST, ref), path.join(DIST, to));
+      fingerprinted.set(ref, to);
+    }
+    html = html.replace(/((?:href|src)=")([^"?#:]+\.(?:css|js))"/g, (m, attr, ref) => attr + fingerprinted.get(ref) + '"');
+    await fs.writeFile(file, html);
+  }
 
   let before = 0, after = 0;
   console.log('\nBuilt the site into the repo root:');

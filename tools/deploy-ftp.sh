@@ -1,24 +1,49 @@
 #!/usr/bin/env bash
-# Uploads a built folder to the HostGator account over FTPS (lftp). Used by azure-pipelines.yml.
+# Uploads a built folder to the HostGator account over FTPS (lftp), then removes what the build no longer has.
+# Used by azure-pipelines.yml.
 #
-#   deploy-ftp.sh <local folder> <remote folder>
+#   deploy-ftp.sh <local folder> <remote folder> [--main-site] [--exclude-dir <dir>]... [--skip <path>]...
+#
+#   --main-site          allow public_html itself as the remote folder (only for the account's main site)
+#   --exclude-dir <dir>  a folder inside the remote folder that belongs to something else: never uploaded into,
+#                        never cleaned up (e.g. agents, when a dashboard lives in public_html/agents)
+#   --skip <path>        a file of the build that must never be on the server: not uploaded, and deleted from
+#                        the server by the cleanup if an earlier upload put it there
 #
 # Needs FTP_HOST, FTP_USER and FTP_PASSWORD in the environment.
-#   FTP_INSECURE_TLS=1  skips checking the server's certificate (HostGator's FTPS certificate is issued to the
-#                       server's own name, e.g. gator1234.hostgator.com; using that name as FTP_HOST is better).
-#   FTP_DEBUG=1         prints the whole FTP conversation.
+#   FTP_INSECURE_TLS=1   skips checking the server's certificate (HostGator's is issued to *.hostgator.com, so use
+#                        the server's name, e.g. gator4080.hostgator.com, as FTP_HOST instead).
+#   FTP_DEBUG=1          prints the whole FTP conversation.
+#   FTP_CLEANUP=0        skips step 3; FTP_CLEANUP=dry lists what it would delete without deleting.
+#   FTP_CLEANUP_MAX=n    the most files step 3 deletes in one run (default 300). Above that it deletes nothing and
+#                        warns: a sign the remote folder is wrong, or holds something else's files.
+#   FTP_KEEP=<regex>     extra server paths (relative to the remote folder) that step 3 must keep.
 #
 # In order:
-#   1. Every file except the .html pages, only what changed. Nothing on the server is deleted here, so files that
-#      only live on the server (uploads, config files) are safe.
-#   2. The .html pages last, so a visitor never gets a page pointing at files that aren't up yet.
-#   3. Old content-hashed bundles the new build no longer uses are deleted (Angular's main-XXXXXXXX.js,
-#      chunk-*.js, styles-*.css, polyfills-*.js, and name.0123456789.css/js), only in folders the build has.
+#   1. Every file except the .html pages, only what changed.
+#   2. The .html pages, index.html last, so a visitor never gets a page pointing at files that aren't up yet.
+#   3. Cleanup: every file and folder on the server that the build doesn't have is deleted (old hashed bundles,
+#      renamed or removed pages and images), except what only belongs on the server: .htaccess, .user.ini,
+#      php.ini, *-config.php (lead-config.php, tildawave-config.php...), error logs, .well-known/ (SSL checks), cgi-bin/, resumes/ (saved by the TildaWave contact form),
+#      folders named like a domain (another site's folder), the --exclude-dir folders and FTP_KEEP.
+#      Each deleted path is printed in the log.
 set -euo pipefail
 
 LOCAL=${1:?local folder}
 REMOTE=${2:-}
 REMOTE=${REMOTE%/}
+shift 2 || true
+MAIN_SITE=no
+EXCLUDE_DIRS=()
+SKIPS=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --main-site) MAIN_SITE=yes; shift ;;
+    --exclude-dir) EXCLUDE_DIRS+=("${2%/}"); shift 2 ;;
+    --skip) SKIPS+=("$2"); shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
 : "${FTP_HOST:?FTP_HOST is not set}" "${FTP_USER:?FTP_USER is not set}" "${FTP_PASSWORD:?FTP_PASSWORD is not set}"
 
 # An Azure variable that was never defined reaches the script as the literal text "$(NAME)".
@@ -28,11 +53,16 @@ case $REMOTE in
     exit 1 ;;
 esac
 # The account's main site lives in public_html itself; another site uploaded there would overwrite its pages and
-# step 3 would delete its bundles. Each site goes in its own folder (e.g. public_html/example.com).
-case ${REMOTE%/} in
-  '' | . | / | public_html | /public_html | '~' | '~/public_html')
-    echo "Refusing to deploy into '$REMOTE': give this site's own folder, e.g. public_html/example.com." >&2
+# the cleanup would delete its files. Each other site goes in its own folder.
+case $REMOTE in
+  . | / | '~')
+    echo "Refusing to deploy into '$REMOTE': give the site's own folder." >&2
     exit 1 ;;
+  public_html | /public_html | '~/public_html')
+    [ $MAIN_SITE = yes ] || {
+      echo "Refusing to deploy into '$REMOTE' (the main site's folder) without --main-site." >&2
+      exit 1
+    } ;;
 esac
 
 [ -f "$LOCAL/index.html" ] || { echo "$LOCAL/index.html not found: did the build run?" >&2; exit 1; }
@@ -52,38 +82,85 @@ ftp() {
   lftp "${DEBUG[@]}" -u "$FTP_USER" --env-password -e "${cmds//$'\n'/ }" "$FTP_HOST"
 }
 
+# Paths (relative to the folders) for the --exclude-dir folders and --skip files, as lftp exclude patterns.
+MIRROR_EXCLUDES=""
+for d in "${EXCLUDE_DIRS[@]}"; do MIRROR_EXCLUDES+=" --exclude '^${d//./\\.}/'"; done
+for f in "${SKIPS[@]}"; do MIRROR_EXCLUDES+=" --exclude '^${f//./\\.}\$'"; done
+is_skipped() { local f; for f in "${SKIPS[@]}"; do [ "$1" = "$f" ] && return 0; done; return 1; }
+
 echo "== $LOCAL -> $REMOTE: files (pages last)"
 pages=""
 while IFS= read -r -d '' f; do
   rel=${f#"$LOCAL/"}
+  is_skipped "$rel" && continue
   reldir=$(dirname "$rel"); [ "$reldir" = . ] && reldir=""
   pages+=" put -O '$REMOTE${reldir:+/$reldir}' '$f';"
 done < <(find "$LOCAL" -type f -name '*.html' ! -name index.html -print0 | sort -z
          find "$LOCAL" -type f -name index.html -print0 | sort -z) # index.html last of all
 ftp "mkdir -p -f '$REMOTE';
-     mirror --reverse --verbose --parallel=4 --no-perms --exclude-glob '*.html' '$LOCAL' '$REMOTE';
+     mirror --reverse --verbose --parallel=4 --no-perms --exclude-glob '*.html' $MIRROR_EXCLUDES '$LOCAL' '$REMOTE';
      $pages"
 
-echo "== $REMOTE: removing old hashed bundles"
-is_hashed() {
-  [[ $1 =~ ^(main|chunk|styles|polyfills)-[A-Za-z0-9_-]{8}\.(js|css)$ || $1 =~ \.[0-9a-f]{10}\.(js|css)$ ]]
-}
-cmds=""
-# Each folder of the build that holds hashed files: compare the server's copy of that folder with the build.
-while IFS= read -r dir; do
-  rel=${dir#"$LOCAL"}; rel=${rel#/}
-  rdir=$REMOTE${rel:+/$rel}
-  while IFS= read -r name; do
-    [ -n "$name" ] && is_hashed "$name" && [ ! -e "$dir/$name" ] || continue
-    echo "   - $rdir/$name"
-    cmds+=" rm -f '$rdir/$name';"
-  done <<< "$(ftp "cls -1 '$rdir/';" | tr -d '\r' | sed 's#.*/##')"
-done < <(find "$LOCAL" -type f \( -name '*.js' -o -name '*.css' \) -print0 |
-         while IFS= read -r -d '' f; do is_hashed "$(basename "$f")" && dirname "$f"; done | sort -u)
+if [ "${FTP_CLEANUP:-1}" = 0 ]; then
+  echo "== cleanup skipped (FTP_CLEANUP=0)"
+  echo "== done"
+  exit 0
+fi
 
-if [ -n "$cmds" ]; then
-  ftp "set cmd:fail-exit false; $cmds"
-else
+echo "== $REMOTE: cleanup (what the build doesn't have)"
+# Kept on the server whatever the build has.
+KEEP='(^|/)(\.htaccess|\.htpasswd|\.user\.ini|php\.ini|error_log|[A-Za-z0-9_-]+-config\.php)$|\.log$|^\.well-known(/|$)|^cgi-bin(/|$)|^resumes(/|$)'
+KEEP+='|^[^/]+\.[A-Za-z]{2,}/' # a top-level folder named like a domain: another site's folder
+for d in "${EXCLUDE_DIRS[@]}"; do KEEP+="|^${d//./\\.}(/|\$)"; done
+[ -n "${FTP_KEEP:-}" ] && KEEP+="|$FTP_KEEP"
+
+declare -A built=() # every file and folder of the build, relative
+while IFS= read -r -d '' p; do
+  rel=${p#"$LOCAL/"}
+  is_skipped "$rel" || built[$rel]=1
+done < <(find "$LOCAL" -mindepth 1 -print0)
+
+# lftp's find lists the remote folder recursively, one path per line, folders ending in "/".
+files=() dirs=() listed_index=no
+while IFS= read -r line; do
+  rel=${line#./}
+  [ -n "$rel" ] || continue
+  [ "$rel" = index.html ] && listed_index=yes
+  if [[ $rel == */ ]]; then
+    rel=${rel%/}
+    [[ $rel =~ $KEEP || $rel/ =~ $KEEP || -n ${built[$rel]:-} ]] || dirs+=("$rel")
+  else
+    [[ $rel =~ $KEEP || -n ${built[$rel]:-} ]] || files+=("$rel")
+  fi
+done <<< "$(ftp "cd '$REMOTE'; find .;" | tr -d '\r')"
+
+MAX=${FTP_CLEANUP_MAX:-300}
+if [ $listed_index = no ]; then
+  # The index.html just uploaded must be in the listing; if not, the listing wasn't read right: delete nothing.
+  echo "##vso[task.logissue type=warning]Cleanup skipped: couldn't read the server's file list for $REMOTE (index.html not in it)."
+elif [ $((${#files[@]} + ${#dirs[@]})) -eq 0 ]; then
   echo "   nothing to remove"
+elif [ "${FTP_CLEANUP:-1}" = dry ]; then
+  echo "   FTP_CLEANUP=dry: nothing deleted. Would remove:"
+  printf '   - %s\n' "${files[@]}"
+  [ ${#dirs[@]} -eq 0 ] || printf '   - %s/\n' "${dirs[@]}"
+elif [ ${#files[@]} -gt "$MAX" ]; then
+  echo "##vso[task.logissue type=warning]Cleanup skipped: ${#files[@]} files on the server in $REMOTE aren't in the build (more than FTP_CLEANUP_MAX=$MAX). Check the folder is right, then raise FTP_CLEANUP_MAX for one run."
+  printf '   would remove: %s\n' "${files[@]:0:20}"
+else
+  cmds="cd '$REMOTE'; set cmd:fail-exit false;"
+  for f in "${files[@]}"; do
+    [[ $f == *"'"* ]] && { echo "   (kept, quote in the name) $f"; continue; }
+    echo "   - $f"
+    cmds+=" rm '$f';"
+  done
+  # Deepest folders first; rmdir only removes a folder that is empty by then, so kept files keep their folder.
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [[ $d == *"'"* ]] && continue
+    echo "   - $d/"
+    cmds+=" rmdir '$d';"
+  done < <(printf '%s\n' "${dirs[@]}" | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
+  ftp "$cmds"
 fi
 echo "== done"

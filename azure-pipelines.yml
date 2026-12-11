@@ -17,7 +17,9 @@
 # Optional pipeline variables: FTP_INSECURE_TLS = 1 if the FTPS certificate doesn't match FTP_HOST (better: use the
 # server name from cPanel, e.g. gator1234.hostgator.com, as FTP_HOST); FTP_DEBUG = 1 to log the FTP conversation.
 #
-# Nothing on the server is deleted except old hashed bundles, so config files kept on the server are never touched.
+# After each upload, files on the server that the build no longer has are deleted. Always kept: .htaccess,
+# .user.ini, php.ini, error logs, .well-known/, cgi-bin/ and other sites' folders (see tools/deploy-ftp.sh).
+# Pipeline variable FTP_CLEANUP = dry lists what would be deleted without deleting; FTP_CLEANUP = 0 turns it off.
 #
 # The build writes the site into the repo root (for GitHub Pages). The pipeline copies the published files into
 # site/, leaving out what _config.yml keeps off GitHub Pages, and uploads that.
@@ -115,4 +117,5 @@ stages:
                     FTP_USER: $(FTP_USER)
                     FTP_PASSWORD: $(FTP_PASSWORD)
                     FTP_INSECURE_TLS: $(FTP_INSECURE_TLS)
+                    FTP_CLEANUP: $(FTP_CLEANUP)
                     REMOTE_DIR: $(SITE_DIR)
