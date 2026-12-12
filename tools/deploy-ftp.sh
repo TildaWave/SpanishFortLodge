@@ -24,7 +24,7 @@
 #   2. The .html pages, index.html last, so a visitor never gets a page pointing at files that aren't up yet.
 #   3. Cleanup: every file and folder on the server that the build doesn't have is deleted (old hashed bundles,
 #      renamed or removed pages and images), except what only belongs on the server: .htaccess, .user.ini,
-#      php.ini, *-config.php (lead-config.php, tildawave-config.php...), error logs, .well-known/ (SSL checks), cgi-bin/, resumes/ (saved by the TildaWave contact form),
+#      php.ini, *-config.php (lead-config.php, tildawave-config.php...), error logs, .well-known/ at any depth (SSL checks), cgi-bin/, resumes/ (saved by the TildaWave contact form),
 #      folders named like a domain (another site's folder), the --exclude-dir folders and FTP_KEEP.
 #      Each deleted path is printed in the log.
 set -euo pipefail
@@ -109,7 +109,7 @@ fi
 
 echo "== $REMOTE: cleanup (what the build doesn't have)"
 # Kept on the server whatever the build has.
-KEEP='(^|/)(\.htaccess|\.htpasswd|\.user\.ini|php\.ini|error_log|[A-Za-z0-9_-]+-config\.php)$|\.log$|^\.well-known(/|$)|^cgi-bin(/|$)|^resumes(/|$)'
+KEEP='(^|/)(\.htaccess|\.htpasswd|\.user\.ini|php\.ini|error_log|[A-Za-z0-9_-]+-config\.php)$|\.log$|(^|/)\.well-known(/|$)|^cgi-bin(/|$)|^resumes(/|$)'
 KEEP+='|^[^/]+\.[A-Za-z]{2,}/' # a top-level folder named like a domain: another site's folder
 for d in "${EXCLUDE_DIRS[@]}"; do KEEP+="|^${d//./\\.}(/|\$)"; done
 [ -n "${FTP_KEEP:-}" ] && KEEP+="|$FTP_KEEP"
@@ -121,18 +121,29 @@ while IFS= read -r -d '' p; do
 done < <(find "$LOCAL" -mindepth 1 -print0)
 
 # lftp's find lists the remote folder recursively, one path per line, folders ending in "/".
-files=() dirs=() listed_index=no
+files=() dirs=() kept=() listed_index=no
 while IFS= read -r line; do
   rel=${line#./}
   [ -n "$rel" ] || continue
   [ "$rel" = index.html ] && listed_index=yes
   if [[ $rel == */ ]]; then
     rel=${rel%/}
-    [[ $rel =~ $KEEP || $rel/ =~ $KEEP || -n ${built[$rel]:-} ]] || dirs+=("$rel")
+    if [[ $rel =~ $KEEP || $rel/ =~ $KEEP ]]; then kept+=("$rel"); elif [ -z "${built[$rel]:-}" ]; then dirs+=("$rel"); fi
   else
-    [[ $rel =~ $KEEP || -n ${built[$rel]:-} ]] || files+=("$rel")
+    if [[ $rel =~ $KEEP ]]; then kept+=("$rel"); elif [ -z "${built[$rel]:-}" ]; then files+=("$rel"); fi
   fi
 done <<< "$(ftp "cd '$REMOTE'; find .;" | tr -d '\r')"
+
+# A folder that holds something kept stays, and so does every folder above it
+if [ ${#dirs[@]} -gt 0 ] && [ ${#kept[@]} -gt 0 ]; then
+  removable=()
+  for d in "${dirs[@]}"; do
+    holds_kept=no
+    for k in "${kept[@]}"; do [[ $k == "$d/"* ]] && { holds_kept=yes; break; }; done
+    [ $holds_kept = yes ] && echo "   (kept, holds a kept file) $d/" || removable+=("$d")
+  done
+  dirs=("${removable[@]}")
+fi
 
 MAX=${FTP_CLEANUP_MAX:-300}
 if [ $listed_index = no ]; then
@@ -161,6 +172,8 @@ else
     echo "   - $d/"
     cmds+=" rmdir '$d';"
   done < <(printf '%s\n' "${dirs[@]}" | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
-  ftp "$cmds"
+  # The upload already succeeded, so a delete the server refuses (a folder that isn't empty, a locked
+  # file) is reported as a warning rather than failing the deploy.
+  ftp "$cmds" || echo "##vso[task.logissue type=warning]Cleanup in $REMOTE: the server refused some deletes (see the log above). The upload itself succeeded."
 fi
 echo "== done"
